@@ -2,6 +2,7 @@
 pragma solidity ^0.8.24;
 
 import {TimeLockMerkleDropH17 as Drop} from "src/TimeLockMerkleDropH17.sol";
+import {Hour17Fixture} from "./Hour17Fixture.sol";
 import {WalletGas} from "./WalletGas.sol";
 
 contract ReturningRecipient {
@@ -15,12 +16,13 @@ contract ReturningRecipient {
 }
 
 /// forge-config: default.fuzz.runs = 1000
-contract TimeLockMerkleDropH17FlowsTest is WalletGas {
-    uint256 private constant OPEN = 1_798_711_200;
-    uint256 private constant EXPIRY = 1_798_797_600;
+contract TimeLockMerkleDropH17FlowsTest is Hour17Fixture, WalletGas {
     address private constant ALICE = address(0xA11CE);
     address payable private constant BOB = payable(address(0xB0B));
 
+    /// @dev Exactly what ships. No genuine path for its root is known.
+    Drop private shipped;
+    /// @dev The shipped code with the root of the fixture tree.
     Drop private drop;
     bytes32 private root;
     address private owner;
@@ -31,9 +33,10 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
     event Swept(address indexed to, uint256 amount);
 
     function setUp() public {
-        drop = new Drop();
-        owner = drop.owner();
-        root = drop.MERKLE_ROOT();
+        shipped = new Drop();
+        owner = shipped.owner();
+        (, root) = _tree(0);
+        drop = _deploy(root, 0);
     }
 
     function test_DeploymentAtTimestampExtremesCannotWrapIntoWindow() public {
@@ -42,10 +45,10 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
         for (uint256 i; i < times.length; ++i) {
             vm.warp(times[i]);
             Drop fresh = new Drop();
-            assertEq(address(fresh).codehash, address(drop).codehash);
+            assertEq(address(fresh).codehash, address(shipped).codehash);
             assertFalse(fresh.isWindowOpen());
             vm.expectRevert(i == 0 ? Drop.NotYetUnlocked.selector : Drop.DropExpired.selector);
-            fresh.claim(17, root, new bytes32[](0));
+            fresh.claim(17, ROOT, new bytes32[](0));
             assertFalse(fresh.isClaimed(17));
         }
     }
@@ -71,9 +74,9 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
         assertTrue(funded);
 
         vm.warp(OPEN);
-        assertSameAtWalletGas(ALICE, address(drop), abi.encodeCall(drop.claim, (17, root, new bytes32[](0))));
+        assertSameAtWalletGas(ALICE, address(drop), abi.encodeCall(drop.claim, (17, _leaf(3), _path(3))));
         vm.prank(ALICE);
-        drop.claim(17, root, new bytes32[](0));
+        drop.claim(17, _leaf(3), _path(3));
         assertEq(address(drop).balance, amount);
 
         vm.warp(EXPIRY);
@@ -93,7 +96,7 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
         drop.sweepAfterExpiry(BOB);
         assertEq(BOB.balance, 1 wei);
         assertEq(address(drop).balance, 0);
-        _checkRecord(17, ALICE, OPEN);
+        _checkRecord(17, ALICE, _leaf(3), OPEN);
     }
 
     function test_EmptySweepsStillCheckTimeAndAuthorityAndEmitNothing() public {
@@ -117,80 +120,99 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
     function test_PrefundedDeploymentAcrossBothWindowEdges() public {
         vm.warp(OPEN - 1);
         bytes32 salt = keccak256("Hour 17");
-        address predicted = vm.computeCreate2Address(salt, keccak256(type(Drop).creationCode), address(this));
+        address predicted = vm.computeCreate2Address(salt, keccak256(_creationCode(root)), address(this));
         vm.deal(predicted, 1 wei);
-        drop = new Drop{salt: salt}();
+        drop = _deploy(root, salt);
         assertEq(address(drop), predicted);
         assertEq(drop.owner(), owner);
         assertEq(address(drop).balance, 1 wei);
 
-        bytes32[] memory path = new bytes32[](0);
+        // Leaf 0 has three siblings and leaf 6 has two, because the tree is unbalanced.
+        bytes32[] memory path = _path(0);
+        bytes32[] memory shortPath = _path(6);
+        assertEq(path.length, 3);
+        assertEq(shortPath.length, 2);
         vm.expectRevert(Drop.NotYetUnlocked.selector);
-        drop.claim(255, root, path);
+        drop.claim(255, _leaf(0), path);
         vm.warp(OPEN);
+        vm.expectEmit(true, true, true, true, address(drop));
+        emit DropClaimed(17, 255, ALICE, _leaf(0), uint64(OPEN));
         vm.prank(ALICE);
-        drop.claim(255, root, path);
+        drop.claim(255, _leaf(0), path);
 
         vm.warp(EXPIRY - 1);
         vm.expectRevert(Drop.AlreadyClaimed.selector);
-        drop.claim(255, root, path);
+        drop.claim(255, _leaf(6), shortPath); // used index, unused leaf
+        vm.expectRevert(Drop.AlreadyClaimed.selector);
+        drop.claim(256, _leaf(0), path); // unused index, used leaf
         vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(17, 256, BOB, root, uint64(EXPIRY - 1));
+        emit DropClaimed(17, 256, BOB, _leaf(6), uint64(EXPIRY - 1));
         vm.prank(BOB);
-        drop.claim(256, root, path);
+        drop.claim(256, _leaf(6), shortPath);
         vm.prank(owner);
         vm.expectRevert(Drop.DropNotExpired.selector);
         drop.sweepAfterExpiry(BOB);
 
         vm.warp(EXPIRY);
         vm.expectRevert(Drop.DropExpired.selector);
-        drop.claim(257, root, path);
+        drop.claim(257, _leaf(1), _path(1));
         vm.expectRevert(Drop.NotOwner.selector);
         drop.sweepAfterExpiry(BOB); // deployer
         vm.prank(owner);
         drop.sweepAfterExpiry(BOB);
         assertEq(BOB.balance, 1 wei);
         assertEq(address(drop).balance, 0);
-        _checkRecord(255, ALICE, OPEN);
-        _checkRecord(256, BOB, EXPIRY - 1);
+        _checkRecord(255, ALICE, _leaf(0), OPEN);
+        _checkRecord(256, BOB, _leaf(6), EXPIRY - 1);
         assertFalse(drop.isClaimed(257));
+        assertFalse(drop.isLeafClaimed(_leaf(1)));
     }
 
-    function testFuzz_RejectsBitFlipAndAppendedSiblingsWithoutConsumingIndex(
+    /// @dev Builds a root over an arbitrary path, so every length and sibling order is accepted, while
+    /// one flipped bit anywhere, a missing sibling or an extra one is refused and consumes nothing.
+    function testFuzz_OnlyTheExactPathClaims(
         uint256 index,
+        bytes32 leaf,
+        bytes32[] memory siblings,
         uint8 bit,
-        bytes32[] memory siblings
+        uint256 position,
+        bool lastSecond
     ) public {
-        vm.warp(OPEN);
-        // The only supplied positive vector is the public root with an empty path.
-        bytes32[] memory empty = new bytes32[](0);
-        bytes32 altered = root ^ bytes32(uint256(1) << bit);
         if (siblings.length == 0) siblings = new bytes32[](1);
-        assertFalse(drop.verifyLeaf(altered, empty));
-        assertFalse(drop.verifyLeaf(root, siblings));
-        vm.expectRevert(Drop.InvalidProof.selector);
-        drop.claim(index, altered, empty);
-        vm.expectRevert(Drop.InvalidProof.selector);
-        drop.claim(index, root, siblings);
-        assertFalse(drop.isClaimed(index));
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
-        assertEq(claimant, address(0));
-        assertEq(leaf, bytes32(0));
-        assertEq(claimedAt, 0);
+        bytes32 top = leaf;
+        for (uint256 i; i < siblings.length; ++i) {
+            top = _pair(top, siblings[i]);
+        }
+        drop = _deploy(top, keccak256("arbitrary path"));
+        uint256 time = lastSecond ? EXPIRY - 1 : OPEN;
+        vm.warp(time);
 
+        bytes32 flip = bytes32(uint256(1) << bit);
+        position = bound(position, 0, siblings.length - 1);
+        _expectRefused(index, leaf ^ flip, siblings);
+        siblings[position] ^= flip;
+        _expectRefused(index, leaf, siblings);
+        siblings[position] ^= flip;
+        _expectRefused(index, leaf, _append(siblings, flip));
+        bytes32[] memory missing = new bytes32[](siblings.length - 1);
+        for (uint256 i; i < missing.length; ++i) {
+            missing[i] = siblings[i];
+        }
+        _expectRefused(index, leaf, missing);
+
+        assertTrue(drop.verifyLeaf(leaf, siblings));
         vm.prank(ALICE);
-        drop.claim(index, root, empty);
-        _checkRecord(index, ALICE, OPEN);
+        drop.claim(index, leaf, siblings);
+        _checkRecord(index, ALICE, leaf, time);
     }
 
     function testFuzz_PacksLowInteriorAndHighBitsIntoOneWord(uint248 word, uint8 offset) public {
         vm.warp(OPEN);
         uint256 first = uint256(word) << 8;
         uint256 middle = bound(offset, 1, 254);
-        bytes32[] memory path = new bytes32[](0);
-        drop.claim(first + 255, root, path);
-        drop.claim(first, root, path);
-        drop.claim(first + middle, root, path);
+        drop.claim(first + 255, _leaf(0), _path(0));
+        drop.claim(first, _leaf(1), _path(1));
+        drop.claim(first + middle, _leaf(2), _path(2));
 
         // Locate the bitmap through its getter so changes to inherited storage don't matter.
         vm.record();
@@ -199,9 +221,21 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
         assertEq(reads.length, 1);
         uint256 mask = 1 | (uint256(1) << middle) | (uint256(1) << 255);
         assertEq(uint256(vm.load(address(drop), reads[0])), mask);
-        drop.claim(first ^ 256, root, path);
+        drop.claim(first ^ 256, _leaf(6), _path(6));
         assertEq(uint256(vm.load(address(drop), reads[0])), mask);
         assertFalse(drop.isClaimed((first ^ 256) + middle));
+    }
+
+    function _expectRefused(uint256 index, bytes32 leaf, bytes32[] memory path) private {
+        assertFalse(drop.verifyLeaf(leaf, path));
+        vm.expectRevert(Drop.InvalidProof.selector);
+        drop.claim(index, leaf, path);
+        assertFalse(drop.isClaimed(index));
+        assertFalse(drop.isLeafClaimed(leaf));
+        (address claimant, bytes32 recorded, uint64 claimedAt) = drop.claimRecord(index);
+        assertEq(claimant, address(0));
+        assertEq(recorded, bytes32(0));
+        assertEq(claimedAt, 0);
     }
 
     function _expectUnavailable(bytes memory data) private {
@@ -211,11 +245,12 @@ contract TimeLockMerkleDropH17FlowsTest is WalletGas {
         assertEq(result.length, 0);
     }
 
-    function _checkRecord(uint256 index, address account, uint256 time) private view {
+    function _checkRecord(uint256 index, address account, bytes32 expected, uint256 time) private view {
         assertTrue(drop.isClaimed(index));
+        assertTrue(drop.isLeafClaimed(expected));
         (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
         assertEq(claimant, account);
-        assertEq(leaf, root);
+        assertEq(leaf, expected);
         assertEq(claimedAt, time);
     }
 }

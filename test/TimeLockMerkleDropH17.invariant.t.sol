@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-import {Test} from "forge-std/Test.sol";
 import {TimeLockMerkleDropH17 as Drop} from "src/TimeLockMerkleDropH17.sol";
+import {Hour17Fixture} from "./Hour17Fixture.sol";
 
-abstract contract Hour17Scenario is Test {
-    uint256 internal constant OPEN = 1_798_711_200;
-    uint256 internal constant EXPIRY = 1_798_797_600;
-    bytes32 internal constant ROOT = 0xc710bac58e013c001d51305b21b1fec19d4e6add5d94c9a8ac680b9842e567b5;
+abstract contract Hour17Scenario is Hour17Fixture {
     address internal constant OWNER = 0x293a101C65A367263141E0F354f1c6fCD190CEf3;
     address payable internal constant ALICE = payable(address(0xA11CE));
     address payable internal constant BOB = payable(address(0xB0B));
@@ -19,11 +16,13 @@ abstract contract Hour17Scenario is Test {
 contract Hour17Handler is Hour17Scenario {
     struct FirstClaim {
         address claimant;
+        bytes32 leaf;
         uint256 time;
     }
 
     Drop private immutable drop;
     mapping(uint256 => FirstClaim) public firstClaim;
+    mapping(bytes32 => bool) public leafUsed;
     uint256 public deposited;
     mapping(address => uint256) public paid;
 
@@ -58,19 +57,31 @@ contract Hour17Handler is Hour17Scenario {
         deposited += amount;
     }
 
-    function claim(uint8 choice, bool asAlice, bool valid) external {
+    /// @dev Half the attempts carry a genuine path. The rest carry the bare public root, no path,
+    /// another leaf's path, or a path with one flipped bit.
+    function claim(uint8 choice, uint8 position, bool asAlice, uint8 kind, uint8 bit) external {
         uint256 index = indices[choice % indices.length];
         address actor = asAlice ? ALICE : BOB;
-        bytes32 leaf = valid ? ROOT : bytes32(0);
+        position = uint8(position % LEAVES);
+        kind %= 8;
+        bytes32 leaf = _leaf(position);
+        (bytes32[] memory path, bytes32 root) = _tree(position);
+        if (kind == 4) (leaf, path) = (root, new bytes32[](0));
+        else if (kind == 5) path = new bytes32[](0);
+        else if (kind == 6) path = _path((position + 1) % LEAVES);
+        else if (kind == 7) path[bit % path.length] ^= bytes32(uint256(1) << bit);
+
         bytes4 error;
         if (block.timestamp < OPEN) error = Drop.NotYetUnlocked.selector;
         else if (block.timestamp >= EXPIRY) error = Drop.DropExpired.selector;
-        else if (firstClaim[index].claimant != address(0)) error = Drop.AlreadyClaimed.selector;
-        else if (!valid) error = Drop.InvalidProof.selector;
+        else if (firstClaim[index].claimant != address(0) || leafUsed[leaf]) error = Drop.AlreadyClaimed.selector;
+        else if (kind > 3) error = Drop.InvalidProof.selector;
 
-        bytes memory data = abi.encodeCall(drop.claim, (index, leaf, new bytes32[](0)));
-        if (!_matches(actor, data, error)) wrongClaimResult = true;
-        if (error == 0) firstClaim[index] = FirstClaim(actor, block.timestamp);
+        if (!_matches(actor, abi.encodeCall(drop.claim, (index, leaf, path)), error)) wrongClaimResult = true;
+        if (error == 0) {
+            firstClaim[index] = FirstClaim(actor, leaf, block.timestamp);
+            leafUsed[leaf] = true;
+        }
     }
 
     function sweep(bool asOwner, uint8 choice) external {
@@ -100,10 +111,12 @@ contract Hour17Handler is Hour17Scenario {
 contract TimeLockMerkleDropH17InvariantTest is Hour17Scenario {
     Drop private drop;
     Hour17Handler private handler;
+    bytes32 private root;
 
     function setUp() public {
         vm.warp(OPEN - 1);
-        drop = new Drop();
+        (, root) = _tree(0);
+        drop = _deploy(root, 0);
         handler = new Hour17Handler(drop);
         targetContract(address(handler));
     }
@@ -121,16 +134,28 @@ contract TimeLockMerkleDropH17InvariantTest is Hour17Scenario {
     function invariant_BitmapAndRecordsMatchFirstValidClaims() public view {
         assertFalse(handler.wrongClaimResult(), "unexpected claim result");
         assertEq(drop.isWindowOpen(), block.timestamp >= OPEN && block.timestamp < EXPIRY);
+        uint256 usedIndices;
+        uint256 usedLeaves;
         for (uint256 i; i < indices.length; ++i) {
             uint256 index = indices[i];
-            (address expected, uint256 time) = handler.firstClaim(index);
+            (address expected, bytes32 expectedLeaf, uint256 time) = handler.firstClaim(index);
             (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
             bool used = expected != address(0);
             assertEq(drop.isClaimed(index), used);
             assertEq(claimant, expected);
-            assertEq(leaf, used ? ROOT : bytes32(0));
+            assertEq(leaf, expectedLeaf);
             assertEq(claimedAt, time);
+            if (used) ++usedIndices;
         }
+
+        // One leaf per used index, so no leaf was ever recorded twice.
+        for (uint256 i; i < LEAVES; ++i) {
+            bool used = drop.isLeafClaimed(_leaf(i));
+            assertEq(used, handler.leafUsed(_leaf(i)));
+            if (used) ++usedLeaves;
+        }
+        assertEq(usedLeaves, usedIndices);
+        assertFalse(drop.isLeafClaimed(root), "bare root was consumed");
     }
 
     function afterInvariant() public {
