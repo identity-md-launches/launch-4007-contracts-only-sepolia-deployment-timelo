@@ -13,7 +13,13 @@ contract TimeLockMerkleDropH17Test is Test {
     address private constant ALICE = address(0xA11CE);
     address payable private constant BOB = payable(address(0xB0B));
 
+    /// @dev The shipped contract with its real root. Nobody here holds a sibling path for that root.
     TimeLockMerkleDropH17 private drop;
+    /// @dev The shipped runtime with only the 32-byte root literal replaced by the root of an
+    /// eight-leaf sorted-pair tree, so that genuine sibling paths exist for the success tests.
+    TimeLockMerkleDropH17 private vault;
+    bytes32[8] private leaves;
+    bytes32 private fixtureRoot;
 
     event DropClaimed(
         uint8 indexed dropHour, uint256 indexed index, address indexed claimant, bytes32 leaf, uint64 claimedAt
@@ -22,6 +28,12 @@ contract TimeLockMerkleDropH17Test is Test {
 
     function setUp() public {
         drop = new TimeLockMerkleDropH17();
+        for (uint256 i; i < 8; ++i) {
+            leaves[i] = keccak256(bytes.concat(keccak256(abi.encode(i, address(uint160(0x1000 + i))))));
+        }
+        fixtureRoot = _levelUp(_levelUp(_levelUp(_leafLevel())))[0];
+        vault = new TimeLockMerkleDropH17();
+        _swapRoot(vault);
     }
 
     function test_LaunchParametersAndEmptyRecord() public view {
@@ -34,7 +46,23 @@ contract TimeLockMerkleDropH17Test is Test {
         assertEq(drop.MERKLE_ROOT(), ROOT);
         assertEq(drop.owner(), OWNER);
         assertNotEq(drop.owner(), address(this));
-        _assertUnused(0);
+        assertFalse(drop.isLeafClaimed(ROOT));
+        _assertUnused(drop, 0);
+    }
+
+    function test_FixtureIsShippedRuntimeWithOnlyRootReplaced() public view {
+        // Putting the real root back restores the shipped runtime byte for byte.
+        bytes memory fixture = address(vault).code;
+        assertNotEq(keccak256(fixture), address(drop).codehash);
+        assertGt(_replaceWord(fixture, fixtureRoot, ROOT), 0);
+        assertEq(keccak256(fixture), address(drop).codehash);
+        assertEq(vault.MERKLE_ROOT(), fixtureRoot);
+        assertEq(vault.owner(), OWNER);
+        for (uint256 i; i < 8; ++i) {
+            assertTrue(vault.verifyLeaf(leaves[i], _proof(i)));
+            assertFalse(drop.verifyLeaf(leaves[i], _proof(i)));
+            assertFalse(vault.verifyLeaf(leaves[i], _proof(i ^ 1)));
+        }
     }
 
     function test_DeploymentAtAndAfterExpiry() public {
@@ -51,71 +79,144 @@ contract TimeLockMerkleDropH17Test is Test {
 
     function test_OneSecondEarlyRevertsBeforeProofCheck() public {
         vm.warp(OPEN - 1);
-        assertFalse(drop.isWindowOpen());
-        assertTrue(drop.verifyLeaf(ROOT, new bytes32[](0)));
+        assertFalse(vault.isWindowOpen());
+        assertTrue(vault.verifyLeaf(leaves[0], _proof(0)));
+        vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
+        vault.claim(0, leaves[0], _proof(0));
+        vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
+        vault.claim(0, bytes32(0), new bytes32[](0));
         vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
         drop.claim(0, ROOT, new bytes32[](0));
-        vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
-        drop.claim(0, bytes32(0), new bytes32[](0));
-        _assertUnused(0);
+        _assertUnused(vault, 0);
+        assertFalse(vault.isLeafClaimed(leaves[0]));
     }
 
     function test_ClaimAtUnlockEmitsAndMovesNoFunds() public {
-        _fund(1 ether);
+        vm.deal(address(this), 1 ether);
+        (bool funded,) = address(vault).call{value: 1 ether}("");
+        assertTrue(funded);
         vm.warp(OPEN);
-        assertTrue(drop.isWindowOpen());
-        vm.expectEmit(true, true, true, true, address(drop));
-        emit DropClaimed(17, 0, ALICE, ROOT, uint64(OPEN));
+        assertTrue(vault.isWindowOpen());
+        vm.expectEmit(true, true, true, true, address(vault));
+        emit DropClaimed(17, 0, ALICE, leaves[0], uint64(OPEN));
         vm.prank(ALICE);
-        drop.claim(0, ROOT, new bytes32[](0));
-        _assertClaim(0, ALICE, OPEN);
-        assertEq(address(drop).balance, 1 ether);
+        vault.claim(0, leaves[0], _proof(0));
+        _assertClaim(0, ALICE, leaves[0], OPEN);
+        assertEq(address(vault).balance, 1 ether);
         assertEq(ALICE.balance, 0);
-        assertEq(drop.totalSupply(), 0);
+        assertEq(vault.totalSupply(), 0);
     }
 
     function test_ClaimRejectsAttachedETH() public {
         vm.warp(OPEN);
         vm.deal(address(this), 1 ether);
-        (bool success,) = address(drop).call{value: 1 ether}(abi.encodeCall(drop.claim, (1, ROOT, new bytes32[](0))));
+        (bool success,) = address(vault).call{value: 1 ether}(abi.encodeCall(vault.claim, (1, leaves[1], _proof(1))));
         assertFalse(success);
-        _assertUnused(1);
-        assertEq(address(drop).balance, 0);
+        _assertUnused(vault, 1);
+        assertFalse(vault.isLeafClaimed(leaves[1]));
+        assertEq(address(vault).balance, 0);
     }
 
     function test_LastSecondSucceedsAndExpiryTakesPrecedence() public {
         vm.warp(EXPIRY - 1);
-        assertTrue(drop.isWindowOpen());
+        assertTrue(vault.isWindowOpen());
         vm.prank(ALICE);
-        drop.claim(17, ROOT, new bytes32[](0));
-        _assertClaim(17, ALICE, EXPIRY - 1);
+        vault.claim(17, leaves[3], _proof(3));
+        _assertClaim(17, ALICE, leaves[3], EXPIRY - 1);
 
         vm.warp(EXPIRY);
-        assertFalse(drop.isWindowOpen());
+        assertFalse(vault.isWindowOpen());
         vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
-        drop.claim(18, ROOT, new bytes32[](0));
+        vault.claim(18, leaves[4], _proof(4));
         vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
-        drop.claim(17, bytes32(0), new bytes32[](0));
-        _assertUnused(18);
-        _assertClaim(17, ALICE, EXPIRY - 1);
-        assertTrue(drop.verifyLeaf(ROOT, new bytes32[](0)));
+        vault.claim(17, bytes32(0), new bytes32[](0));
+        _assertUnused(vault, 18);
+        assertFalse(vault.isLeafClaimed(leaves[4]));
+        _assertClaim(17, ALICE, leaves[3], EXPIRY - 1);
+        assertTrue(vault.verifyLeaf(leaves[4], _proof(4)));
     }
 
     function test_DuplicatePrecedesProofCheckAndKeepsOriginalRecord() public {
         vm.warp(OPEN);
         vm.prank(ALICE);
-        drop.claim(1, ROOT, new bytes32[](0));
+        vault.claim(1, leaves[1], _proof(1));
         vm.warp(OPEN + 1);
         vm.startPrank(BOB);
+        // A different, genuine leaf cannot displace the record at a used index.
         vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
-        drop.claim(1, ROOT, new bytes32[](0));
+        vault.claim(1, leaves[2], _proof(2));
         vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
-        drop.claim(1, bytes32(0), new bytes32[](0));
+        vault.claim(1, leaves[1], _proof(1));
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vault.claim(1, bytes32(0), new bytes32[](0));
         vm.stopPrank();
-        _assertClaim(1, ALICE, OPEN);
+        _assertClaim(1, ALICE, leaves[1], OPEN);
+        assertFalse(vault.isLeafClaimed(leaves[2]));
     }
 
-    function test_InvalidPathsDoNotConsumeIndex() public {
+    function test_LeafIsConsumedOnceAcrossIndicesAndCallers() public {
+        vm.warp(OPEN);
+        vm.prank(ALICE);
+        vault.claim(0, leaves[0], _proof(0));
+        assertTrue(vault.isLeafClaimed(leaves[0]));
+
+        // The same leaf is refused at every other index, from its first submitter and from others.
+        vm.prank(ALICE);
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vault.claim(1, leaves[0], _proof(0));
+        vm.prank(BOB);
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vault.claim(type(uint256).max, leaves[0], _proof(0));
+        // A used leaf reports AlreadyClaimed whatever path accompanies it.
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vault.claim(2, leaves[0], new bytes32[](0));
+        _assertUnused(vault, 1);
+        _assertUnused(vault, 2);
+        _assertUnused(vault, type(uint256).max);
+
+        // The refused indices stay available to the other leaves.
+        vm.prank(BOB);
+        vault.claim(1, leaves[1], _proof(1));
+        _assertClaim(0, ALICE, leaves[0], OPEN);
+        _assertClaim(1, BOB, leaves[1], OPEN);
+    }
+
+    function test_PublicRootWithEmptyPathIsRefused() public {
+        bytes32[] memory none = new bytes32[](0);
+        // The view is the specified OpenZeppelin call and stays true for the root itself.
+        assertTrue(drop.verifyLeaf(ROOT, none));
+        assertTrue(vault.verifyLeaf(fixtureRoot, none));
+
+        vm.warp(OPEN);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        drop.claim(0, ROOT, none);
+        vm.prank(ALICE);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vault.claim(0, fixtureRoot, none);
+        vm.warp(EXPIRY - 1);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        drop.claim(44, ROOT, none);
+        _assertUnused(drop, 0);
+        _assertUnused(drop, 44);
+        _assertUnused(vault, 0);
+        assertFalse(drop.isLeafClaimed(ROOT));
+        assertFalse(vault.isLeafClaimed(fixtureRoot));
+    }
+
+    function testFuzz_RootAloneNeverClaims(uint256 index, address caller, uint32 offset) public {
+        vm.warp(OPEN + (uint256(offset) % 1 days));
+        bytes32[] memory none = new bytes32[](0);
+        vm.startPrank(caller);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        drop.claim(index, ROOT, none);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vault.claim(index, fixtureRoot, none);
+        vm.stopPrank();
+        _assertUnused(drop, index);
+        _assertUnused(vault, index);
+    }
+
+    function test_InvalidPathsDoNotConsumeIndexOrLeaf() public {
         vm.warp(OPEN);
         bytes32[] memory proof = new bytes32[](2);
         proof[0] = bytes32(uint256(1));
@@ -123,47 +224,92 @@ contract TimeLockMerkleDropH17Test is Test {
         assertFalse(drop.verifyLeaf(ROOT, proof));
         vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         drop.claim(42, ROOT, proof);
-        assertFalse(drop.verifyLeaf(bytes32(0), new bytes32[](0)));
         vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         drop.claim(42, bytes32(0), new bytes32[](0));
-        _assertUnused(42);
+        // A path that is genuine for another root proves nothing here.
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        drop.claim(42, leaves[5], _proof(5));
+        _assertUnused(drop, 42);
 
-        drop.claim(42, ROOT, new bytes32[](0));
-        _assertClaim(42, address(this), OPEN);
+        // Another leaf's path, a truncated path and an overlong path all fail.
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vault.claim(42, leaves[5], _proof(6));
+        bytes32[] memory full = _proof(5);
+        bytes32[] memory short = new bytes32[](2);
+        short[0] = full[0];
+        short[1] = full[1];
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vault.claim(42, leaves[5], short);
+        bytes32[] memory long = new bytes32[](4);
+        long[0] = full[0];
+        long[1] = full[1];
+        long[2] = full[2];
+        long[3] = fixtureRoot;
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vault.claim(42, leaves[5], long);
+        vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
+        vault.claim(42, leaves[5], new bytes32[](0));
+        _assertUnused(vault, 42);
+        assertFalse(vault.isLeafClaimed(leaves[5]));
+
+        vault.claim(42, leaves[5], full);
+        _assertClaim(42, address(this), leaves[5], OPEN);
     }
 
-    function test_SameProofWorksAcrossCallersAndBitmapWords() public {
+    function test_DistinctLeavesClaimAcrossCallersAndBitmapWords() public {
         vm.warp(OPEN);
         vm.prank(ALICE);
-        drop.claim(255, ROOT, new bytes32[](0));
-        _assertUnused(254);
-        _assertUnused(256);
+        vault.claim(255, leaves[0], _proof(0));
+        _assertUnused(vault, 254);
+        _assertUnused(vault, 256);
         vm.prank(BOB);
-        drop.claim(256, ROOT, new bytes32[](0));
-        drop.claim(type(uint256).max, ROOT, new bytes32[](0));
-        _assertClaim(255, ALICE, OPEN);
-        _assertClaim(256, BOB, OPEN);
-        _assertClaim(type(uint256).max, address(this), OPEN);
-        _assertUnused(0);
+        vault.claim(256, leaves[1], _proof(1));
+        vault.claim(type(uint256).max, leaves[7], _proof(7));
+        _assertClaim(255, ALICE, leaves[0], OPEN);
+        _assertClaim(256, BOB, leaves[1], OPEN);
+        _assertClaim(type(uint256).max, address(this), leaves[7], OPEN);
+        _assertUnused(vault, 0);
+        assertFalse(vault.isLeafClaimed(leaves[2]));
     }
 
-    function testFuzz_ClaimWithinWindowIsolatesBits(uint256 index, uint32 offset) public {
+    /// @dev Documents what the proof does not cover: the path authenticates the leaf, not the sender
+    /// or the index, so whoever submits a genuine pair first is the one recorded.
+    function test_KnownLimit_FirstSubmitterOfAPairIsRecorded() public {
+        vm.warp(OPEN);
+        vm.prank(BOB);
+        vault.claim(9, leaves[0], _proof(0));
+        vm.prank(address(0x1000));
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vault.claim(0, leaves[0], _proof(0));
+        _assertClaim(9, BOB, leaves[0], OPEN);
+    }
+
+    function testFuzz_ClaimWithinWindowIsolatesBits(uint256 index, uint32 offset, uint8 first, uint8 step) public {
         uint256 timestamp = OPEN + (uint256(offset) % 1 days);
+        uint256 a = uint256(first) % 8;
+        uint256 b = (a + 1 + (uint256(step) % 7)) % 8;
+        uint256 c = (b + 1) % 8 == a ? (b + 2) % 8 : (b + 1) % 8;
         vm.warp(timestamp);
-        assertTrue(drop.isWindowOpen());
+        assertTrue(vault.isWindowOpen());
         vm.prank(ALICE);
-        drop.claim(index, ROOT, new bytes32[](0));
+        vault.claim(index, leaves[a], _proof(a));
 
         // Toggle a bit within the same word, then the word number at the same bit offset.
-        _assertUnused(index ^ 1);
-        _assertUnused(index ^ 256);
+        _assertUnused(vault, index ^ 1);
+        _assertUnused(vault, index ^ 256);
         vm.prank(BOB);
-        drop.claim(index ^ 1, ROOT, new bytes32[](0));
-        _assertClaim(index, ALICE, timestamp);
-        _assertClaim(index ^ 1, BOB, timestamp);
-        _assertUnused(index ^ 256);
+        vault.claim(index ^ 1, leaves[b], _proof(b));
+        _assertClaim(index, ALICE, leaves[a], timestamp);
+        _assertClaim(index ^ 1, BOB, leaves[b], timestamp);
+        _assertUnused(vault, index ^ 256);
+
+        // A fresh leaf cannot reuse the index, and a used leaf cannot take a fresh index.
         vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
-        drop.claim(index, ROOT, new bytes32[](0));
+        vault.claim(index, leaves[c], _proof(c));
+        vm.expectRevert(TimeLockMerkleDropH17.AlreadyClaimed.selector);
+        vault.claim(index ^ 256, leaves[a], _proof(a));
+        _assertUnused(vault, index ^ 256);
+        assertFalse(vault.isLeafClaimed(leaves[c]));
     }
 
     function testFuzz_DeploymentAndClaimWindow(uint256 time) public {
@@ -174,9 +320,19 @@ contract TimeLockMerkleDropH17Test is Test {
         bool open = timestamp >= OPEN && timestamp < EXPIRY;
         assertEq(fresh.isWindowOpen(), open);
         if (timestamp < OPEN) vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
-        if (timestamp >= EXPIRY) vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
+        else if (timestamp >= EXPIRY) vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
+        else vm.expectRevert(TimeLockMerkleDropH17.InvalidProof.selector);
         fresh.claim(0, ROOT, new bytes32[](0));
+        assertFalse(fresh.isClaimed(0));
+
+        // The same deployment with a root whose tree is known accepts a genuine path only in the window.
+        _swapRoot(fresh);
+        bytes32[] memory proof = _proof(6);
+        if (timestamp < OPEN) vm.expectRevert(TimeLockMerkleDropH17.NotYetUnlocked.selector);
+        if (timestamp >= EXPIRY) vm.expectRevert(TimeLockMerkleDropH17.DropExpired.selector);
+        fresh.claim(0, leaves[6], proof);
         assertEq(fresh.isClaimed(0), open);
+        assertEq(fresh.isLeafClaimed(leaves[6]), open);
     }
 
     function test_OnlyOwnerCanSweepAndOnlyStartingAtExpiry() public {
@@ -256,20 +412,76 @@ contract TimeLockMerkleDropH17Test is Test {
         assertTrue(success);
     }
 
-    function _assertUnused(uint256 index) private view {
-        assertFalse(drop.isClaimed(index));
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
+    function _assertUnused(TimeLockMerkleDropH17 target, uint256 index) private view {
+        assertFalse(target.isClaimed(index));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = target.claimRecord(index);
         assertEq(claimant, address(0));
         assertEq(leaf, bytes32(0));
         assertEq(claimedAt, 0);
     }
 
-    function _assertClaim(uint256 index, address expectedClaimant, uint256 expectedTime) private view {
-        assertTrue(drop.isClaimed(index));
-        (address claimant, bytes32 leaf, uint64 claimedAt) = drop.claimRecord(index);
+    function _assertClaim(uint256 index, address expectedClaimant, bytes32 expectedLeaf, uint256 expectedTime)
+        private
+        view
+    {
+        assertTrue(vault.isClaimed(index));
+        assertTrue(vault.isLeafClaimed(expectedLeaf));
+        (address claimant, bytes32 leaf, uint64 claimedAt) = vault.claimRecord(index);
         assertEq(claimant, expectedClaimant);
-        assertEq(leaf, ROOT);
+        assertEq(leaf, expectedLeaf);
         assertEq(claimedAt, expectedTime);
+    }
+
+    /// @dev Rewrites the root literal in place, keeping the address and its storage.
+    function _swapRoot(TimeLockMerkleDropH17 target) private {
+        bytes memory code = address(target).code;
+        assertGt(_replaceWord(code, ROOT, fixtureRoot), 0);
+        vm.etch(address(target), code);
+        assertEq(target.MERKLE_ROOT(), fixtureRoot);
+    }
+
+    function _replaceWord(bytes memory code, bytes32 from, bytes32 to) private pure returns (uint256 swaps) {
+        for (uint256 i; i + 32 <= code.length; ++i) {
+            bytes32 word;
+            assembly ("memory-safe") {
+                word := mload(add(add(code, 32), i))
+            }
+            if (word == from) {
+                assembly ("memory-safe") {
+                    mstore(add(add(code, 32), i), to)
+                }
+                ++swaps;
+            }
+        }
+    }
+
+    function _pair(bytes32 a, bytes32 b) private pure returns (bytes32) {
+        return a < b ? keccak256(abi.encode(a, b)) : keccak256(abi.encode(b, a));
+    }
+
+    function _leafLevel() private view returns (bytes32[] memory level) {
+        level = new bytes32[](8);
+        for (uint256 i; i < 8; ++i) {
+            level[i] = leaves[i];
+        }
+    }
+
+    function _levelUp(bytes32[] memory level) private pure returns (bytes32[] memory next) {
+        next = new bytes32[](level.length / 2);
+        for (uint256 i; i < next.length; ++i) {
+            next[i] = _pair(level[2 * i], level[2 * i + 1]);
+        }
+    }
+
+    /// @dev Sibling path of leaves[position], bottom up.
+    function _proof(uint256 position) private view returns (bytes32[] memory proof) {
+        bytes32[] memory level = _leafLevel();
+        proof = new bytes32[](3);
+        for (uint256 depth; depth < 3; ++depth) {
+            proof[depth] = level[position ^ 1];
+            level = _levelUp(level);
+            position >>= 1;
+        }
     }
 }
 

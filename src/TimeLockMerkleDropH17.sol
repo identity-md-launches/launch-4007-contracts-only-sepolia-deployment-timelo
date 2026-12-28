@@ -6,8 +6,9 @@ import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProo
 import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
 
 /// @title Secret Santa Hour 17 — Subfactorial Growth
-/// @notice Records the first successful submission per index. Claims pay nothing.
-/// @dev Proofs verify the supplied bytes32 alone. Neither index nor sender is authenticated.
+/// @notice Records the first successful submission per index and per leaf. Claims pay nothing.
+/// @dev A claim needs a nonempty sibling path, and each leaf is accepted once. The proof still covers
+/// the supplied bytes32 alone, so neither index nor sender is authenticated.
 contract TimeLockMerkleDropH17 is ReentrancyGuard {
     using BitMaps for BitMaps.BitMap;
 
@@ -27,6 +28,7 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
 
     BitMaps.BitMap private _claimed;
     mapping(uint256 index => ClaimRecord) private _records;
+    mapping(bytes32 leaf => bool) private _leafClaimed;
 
     error NotYetUnlocked();
     error DropExpired();
@@ -65,13 +67,18 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
         return _claimed.get(index);
     }
 
+    /// @notice True once a claim has consumed this leaf, at whichever index it was submitted.
+    function isLeafClaimed(bytes32 leaf) public view returns (bool) {
+        return _leafClaimed[leaf];
+    }
+
     /// @notice Returns all zeros for an unclaimed index.
     function claimRecord(uint256 index) external view returns (address claimant, bytes32 leaf, uint64 claimedAt) {
         ClaimRecord storage record = _records[index];
         return (record.claimant, record.leaf, record.claimedAt);
     }
 
-    /// @dev An empty path verifies when leaf equals MERKLE_ROOT.
+    /// @dev An empty path verifies when leaf equals MERKLE_ROOT. claim() refuses empty paths.
     function verifyLeaf(bytes32 leaf, bytes32[] calldata proof) public pure returns (bool) {
         return MerkleProof.verify(proof, MERKLE_ROOT, leaf);
     }
@@ -79,12 +86,14 @@ contract TimeLockMerkleDropH17 is ReentrancyGuard {
     function claim(uint256 index, bytes32 leaf, bytes32[] calldata proof) external {
         if (block.timestamp < UNLOCK_AT) revert NotYetUnlocked();
         if (block.timestamp >= EXPIRES_AT) revert DropExpired();
-        if (isClaimed(index)) revert AlreadyClaimed();
-        if (!verifyLeaf(leaf, proof)) revert InvalidProof();
+        if (isClaimed(index) || isLeafClaimed(leaf)) revert AlreadyClaimed();
+        // The root is public. Without a sibling path it proves nothing about the caller.
+        if (proof.length == 0 || !verifyLeaf(leaf, proof)) revert InvalidProof();
 
         // The exclusive expiry bounds every successful timestamp well below 2^64.
         uint64 claimedAt = uint64(block.timestamp);
         _claimed.set(index);
+        _leafClaimed[leaf] = true;
         _records[index] = ClaimRecord({claimant: msg.sender, claimedAt: claimedAt, leaf: leaf});
         emit DropClaimed(DROP_HOUR, index, msg.sender, leaf, claimedAt);
     }

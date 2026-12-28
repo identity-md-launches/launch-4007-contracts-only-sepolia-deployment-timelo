@@ -2,13 +2,26 @@
 
 Secret Santa (#simsanta) for cee.wtf, hour 17 of 24. **Subfactorial Growth** — D2=1, D3=2, D4=9, D5=44.
 
-The vault records the first successful submission at each index during a fixed 24-hour window. Claims cost only network gas and distribute no ETH or tokens. There is no protocol token, minting, fee, pause switch, proxy, upgrade path or ownership transfer.
+The vault records the first successful submission at each index, and of each leaf, during a fixed 24-hour window. Claims cost only network gas and distribute no ETH or tokens. There is no protocol token, minting, fee, pause switch, proxy, upgrade path or ownership transfer.
 
 ## What a claim proves
 
-**Anyone can consume any unused index while the window is open.** The specified verifier takes a caller-supplied `bytes32` and applies OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`. It hashes sorted sibling pairs with Keccak-256. With no siblings, the computed value is the input itself, so the public root and an empty proof pass verification.
+A successful `claim(index, leaf, proof)` proves that the submitter presented a `bytes32` together with a nonempty sibling path that hashes up to `MERKLE_ROOT`, and that neither the index nor that `bytes32` had been used before. `verifyLeaf` is exactly OpenZeppelin `MerkleProof.verify(proof, MERKLE_ROOT, leaf)`, which hashes sorted sibling pairs with Keccak-256. `claim` adds two rules on top of it:
 
-The contract never derives the leaf from the caller or index. A proof can be copied, submitted first by someone else, or reused at other indices. Even a leaf that encodes an address off chain has no enforced connection to the sender. The event records who submitted first. **Do not use it as evidence of eligibility or as authorization for rewards.** If the campaign needs exclusive allocations, resolve that requirement before launch. The deployed verifier cannot be changed.
+- **An empty path is refused with `InvalidProof`.** With no siblings the computed value is the input itself, so the public root would pass. `verifyLeaf(MERKLE_ROOT, [])` still returns `true` as a view. `claim` does not accept it.
+- **Each leaf is accepted once.** After a claim, `isLeafClaimed(leaf)` is `true` and the same leaf reverts `AlreadyClaimed` at every index, from every sender.
+
+These rules rest on two assumptions about the campaign tree, which the brief did not supply. Both hold for an ordinary Merkle drop, and neither can be changed after deployment:
+
+1. **The tree has at least two leaves.** In a one-leaf tree the leaf is the root and its only path is empty, so no claim could ever succeed.
+2. **Each leaf is meant to be claimed once.** A campaign that expects one leaf to be recorded at several indices gets only the first.
+
+What the proof still does not cover:
+
+- **Sender and index are not authenticated.** The contract does not know how leaves were encoded, so it cannot derive a leaf from the caller or the index. A leaf and its path are plaintext calldata. Whoever submits a genuine pair first, at any unused index, is recorded as the claimant, and the leaf is then spent. A holder whose pending transaction is copied and overtaken cannot claim that leaf again.
+- **Interior nodes are accepted as leaves.** A node above the leaves verifies with the remaining suffix of a real path. Anyone who has seen one genuine path can submit its interior nodes, once each, at unused indices.
+
+Both follow from the specified interface, where the caller supplies the leaf. Closing them needs the tree's leaf encoding or depth compiled in. **Do not treat `DropClaimed` or `claimRecord` as proof of who was eligible, and do not authorize rewards from them alone.** Match the recorded leaf against the published campaign list, and keep sibling paths private until their holders have claimed.
 
 ## Sepolia deployment
 
@@ -29,8 +42,8 @@ The launch service deploys this single contract through its factory. The supplie
 ## After launch
 
 - **Launch operator** — Confirm chain, runtime, owner, root and both timestamps at the deployed address before publishing it. Arrange independent review before entrusting funds to the contract. The launch service handles the manifest, broadcast and explorer verification.
-- **Campaign operator** — Publish the intended indices, leaves and sibling paths. Check the campaign data against `verifyLeaf(leaf, proof)`, which is available at any time. No on-chain setting can repair an incorrect root.
-- **Claimant** — Check `isWindowOpen()` and `isClaimed(index)`, then call `claim(index, leaf, proof)` with zero value. The block timestamp at inclusion controls acceptance. Checks run in order and revert with `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed` or `InvalidProof`. A successful call sets one bit in a 256-index word and emits `DropClaimed` with hour, index and sender indexed. Read `claimRecord(index)` for the sender, leaf and timestamp in seconds. All three are zero before a claim.
+- **Campaign operator** — Confirm the tree behind the root has at least two leaves and that every leaf is meant to be claimed once. If either is false, do not launch this build. Give each holder their index, leaf and sibling path. Check every entry with `verifyLeaf(leaf, proof)`, which is available at any time, and check that every path is nonempty. Paths that are published openly can be submitted by anyone. No on-chain setting can repair an incorrect root.
+- **Claimant** — Check `isWindowOpen()`, `isClaimed(index)` and `isLeafClaimed(leaf)`, then call `claim(index, leaf, proof)` with zero value. The block timestamp at inclusion controls acceptance. Checks run in order and revert with `NotYetUnlocked`, `DropExpired`, `AlreadyClaimed` (index or leaf already used) or `InvalidProof` (empty or wrong path). A successful call sets one bit in a 256-index word, marks the leaf used and emits `DropClaimed` with hour, index and sender indexed. Read `claimRecord(index)` for the sender, leaf and timestamp in seconds. All three are zero before a claim.
 - **Owner** — No funding is required. Plain ETH transfers are accepted at any time and create no refund rights. From `EXPIRES_AT` onward, only the fixed owner can call `sweepAfterExpiry(to)` to send the full balance to a payable destination. Zero and the vault itself are rejected. An empty balance is a no-op. A rejected transfer reverts the entire sweep, allowing a retry. Successful transfers emit `Swept`. Later ETH can be swept again. Keep control of the owner wallet, as there is no replacement or token recovery function.
 
 ## Reproduce locally
@@ -43,4 +56,6 @@ FOUNDRY_FUZZ_SEED=0x1f1c09a2bd6af6e89998203b285a302e44b46f4b3d4fe51e7eeb95288d72
 forge fmt --check
 ```
 
-The tests use `vm.warp` at both boundaries, exercise bitmap isolation, event fields, error precedence, withdrawals and an owner callback, and fuzz deployment time, indices and late deposits. For a longer run, append `--fuzz-runs 10000` to the test command. The brief supplied a root without a campaign tree or nonempty proof. Successful tests use that exact root and an empty path. Invalid-path tests cover both empty and nonempty paths.
+The tests use `vm.warp` at both boundaries, exercise bitmap isolation, event fields, error precedence, withdrawals and an owner callback, and fuzz deployment time, indices, leaves, callers and late deposits. For a longer run, append `--fuzz-runs 10000` to the test command.
+
+The brief supplied a root without a campaign tree, so no genuine sibling path for the real root exists here. Against the real root the tests prove refusals only: the root with an empty path, wrong paths, and paths from another tree. Successful claims run on the shipped runtime with only the 32-byte root literal replaced, through `vm.etch`, by the root of an eight-leaf test tree. One test restores the literal and checks the result equals the shipped runtime byte for byte. No test covers a genuine path for the real root, an unbalanced tree, or a rejected interior node. The last is accepted, as described above.
